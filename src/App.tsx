@@ -9,7 +9,7 @@ import {
   Trophy, RotateCcw, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight,
   Info, AlertCircle, Upload, Plus, Loader2, Edit2, Check, ArrowUp, ArrowDown,
   Trash2, ListOrdered, Copy, ClipboardCopy, Download, Settings, X, Menu,
-  Eye, Image, FileImage, ExternalLink, FileSpreadsheet, LogIn, LogOut
+  Eye, Image, FileImage, ExternalLink, FileSpreadsheet, LogIn, LogOut, Lock, Unlock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { GoogleGenAI } from '@google/genai';
@@ -53,8 +53,10 @@ export default function App() {
   const [appTitle, setAppTitle] = useState(defaultTitle);
   const [clearUrl, setClearUrl] = useState<string>(defaultClearUrl);
   const [spreadsheetUrl, setSpreadsheetUrl] = useState<string>(() => {
-    return localStorage.getItem('tsumeShogiSpreadsheetUrl') || defaultSpreadsheetUrl;
+    return defaultSpreadsheetUrl || localStorage.getItem('tsumeShogiSpreadsheetUrl') || '';
   });
+  const [isSpreadsheetUrlLocked, setIsSpreadsheetUrlLocked] = useState<boolean>(true);
+  const [loadingDatasetId, setLoadingDatasetId] = useState<string | null>(null);
   const [targetSheetTitle, setTargetSheetTitle] = useState<string>(() => {
     return localStorage.getItem('tsumeShogiTargetSheetTitle') || defaultSheetTitle;
   });
@@ -91,7 +93,7 @@ export default function App() {
       fetch('/api/problems', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ appTitle: newTitle, clearUrl, spreadsheetUrl, sheetTitle: nextSheet, problems })
+        body: JSON.stringify({ appTitle: newTitle, clearUrl, spreadsheetUrl: spreadsheetUrl || defaultSpreadsheetUrl, sheetTitle: nextSheet, problems })
       }).catch(e => console.error("Failed to save title", e));
     }
     setIsEditingTitle(false);
@@ -139,8 +141,14 @@ export default function App() {
   };
 
   const [solutionsMap, setSolutionsMap] = useState<Record<string, Move[]>>({});
+  const solutionsMapRef = useRef<Record<string, Move[]>>({});
+  const syncedSheetsSessionRef = useRef<Set<string>>(new Set());
+  const startupPrefetchPromisesRef = useRef<
+    Map<string, Promise<{ syncedCount: number; sheetOnlyMap: Record<string, Move[]> }>>
+  >(new Map());
 
   const saveSolutionsMap = async (newMap: Record<string, Move[]>) => {
+    solutionsMapRef.current = newMap;
     setSolutionsMap(newMap);
     try {
       await setIDBValue('tsumeShogiSolutionsMap', newMap);
@@ -153,6 +161,12 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newMap)
     }).catch(() => {});
+  };
+
+  const mergeSolutionsMap = async (updates: Record<string, Move[]>) => {
+    const merged = { ...solutionsMapRef.current, ...updates };
+    await saveSolutionsMap(merged);
+    return merged;
   };
   
   const [isUploading, setIsUploading] = useState(false);
@@ -181,6 +195,7 @@ export default function App() {
     currentSpreadsheetUrl = spreadsheetUrl,
     currentSheetTitle = targetSheetTitle
   ) => {
+    const resolvedSpreadsheet = currentSpreadsheetUrl || defaultSpreadsheetUrl;
     setProblems(newProblems);
     try {
       await setIDBValue('tsumeShogiProblems', newProblems);
@@ -193,8 +208,8 @@ export default function App() {
       if (currentClearUrl) {
         localStorage.setItem('tsumeShogiClearUrl', currentClearUrl);
       }
-      if (currentSpreadsheetUrl) {
-        localStorage.setItem('tsumeShogiSpreadsheetUrl', currentSpreadsheetUrl);
+      if (resolvedSpreadsheet) {
+        localStorage.setItem('tsumeShogiSpreadsheetUrl', resolvedSpreadsheet);
       }
       if (currentSheetTitle) {
         localStorage.setItem('tsumeShogiTargetSheetTitle', currentSheetTitle);
@@ -210,7 +225,7 @@ export default function App() {
         body: JSON.stringify({
           appTitle: currentTitle,
           clearUrl: currentClearUrl,
-          spreadsheetUrl: currentSpreadsheetUrl,
+          spreadsheetUrl: resolvedSpreadsheet,
           sheetTitle: currentSheetTitle,
           problems: newProblems
         })
@@ -314,91 +329,204 @@ export default function App() {
     setTimerRemaining(null);
   };
 
-  const loadDataSetFromStartup = async (dataset: DataSet) => {
-    const nextSheetTitle = dataset.sheetTitle || sanitizeSheetTitle(dataset.appTitle || dataset.title);
-    setTargetSheetTitle(nextSheetTitle);
-    localStorage.setItem('tsumeShogiTargetSheetTitle', nextSheetTitle);
+  const buildSheetMapFromAnswers = (
+    sheetAnswers: Awaited<ReturnType<typeof fetchAnswersFromSpreadsheet>>,
+    targetProblems: Problem[],
+    sheetTitle: string
+  ) => {
+    const sheetPrefix = `sheet_${sanitizeSheetTitle(sheetTitle)}::`;
+    const sheetOnlyMap: Record<string, Move[]> = {};
+    let syncedCount = 0;
 
-    const problemsWithImages = attachAnswerImages(dataset.problems, answerImagesMap);
-    const problemsWithSolutions = attachRegisteredSolutions(problemsWithImages, solutionsMap, false, nextSheetTitle);
-    setProblems(problemsWithSolutions);
-    setAppTitle(dataset.appTitle);
-    localStorage.setItem('tsumeShogiAppTitle', dataset.appTitle);
-    
-    const nextClearUrl = dataset.clearUrl || defaultClearUrl;
-    setClearUrl(nextClearUrl);
-    localStorage.setItem('tsumeShogiClearUrl', nextClearUrl);
-
-    const nextSpreadsheetUrl = dataset.spreadsheetUrl || spreadsheetUrl || localStorage.getItem('tsumeShogiSpreadsheetUrl') || defaultSpreadsheetUrl;
-    setSpreadsheetUrl(nextSpreadsheetUrl);
-    if (nextSpreadsheetUrl) {
-      localStorage.setItem('tsumeShogiSpreadsheetUrl', nextSpreadsheetUrl);
-    }
-
-    const shouldRandom = localStorage.getItem('tsumeShogiRandomOrder') === 'true';
-    if (shouldRandom && problemsWithSolutions.length > 0) {
-      setCurrentProblemIndex(Math.floor(Math.random() * problemsWithSolutions.length));
-    } else {
-      setCurrentProblemIndex(0);
-    }
-    
-    setResetTrigger(prev => prev + 1);
-    
-    saveProblemsData(problemsWithSolutions, dataset.appTitle, nextClearUrl, nextSpreadsheetUrl, nextSheetTitle);
-
-    const sheetId = extractSpreadsheetId(nextSpreadsheetUrl);
-    const sheetGid = extractSpreadsheetGid(nextSpreadsheetUrl);
-    if (sheetId) {
-      const sheetPrefix = `sheet_${nextSheetTitle}::`;
-      fetchAnswersFromSpreadsheet(sheetId, null, sheetGid, nextSheetTitle).then((sheetAnswers) => {
-        if (sheetAnswers && sheetAnswers.length > 0) {
-          const sheetOnlyMap: Record<string, Move[]> = {};
-          let hasNew = false;
-          sheetAnswers.forEach(item => {
-            let moves: Move[] | null = null;
-            if (item.rawJson) {
-              try {
-                const parsed = JSON.parse(item.rawJson);
-                if (Array.isArray(parsed) && parsed.length > 0) moves = parsed;
-              } catch (e) {}
-            }
-            if (!moves && item.movesText && item.sfen) {
-              moves = parseJapaneseMovesToMoves(item.movesText, item.sfen);
-            }
-            if (!moves && item.movesText) {
-              const matchProb = dataset.problems.find(p =>
-                (p.title && item.title && p.title.trim() === item.title.trim()) ||
-                (item.problemLabel && item.problemLabel.includes(String(p.id)))
-              );
-              if (matchProb?.initialSfen) {
-                moves = parseJapaneseMovesToMoves(item.movesText, matchProb.initialSfen);
-              }
-            }
-            if (moves && moves.length > 0) {
-              hasNew = true;
-              if (item.problemLabel) {
-                const numMatch = item.problemLabel.match(/\d+/);
-                if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
-              }
-              if (item.title) {
-                sheetOnlyMap[`${sheetPrefix}title_${item.title}`] = moves;
-                const numMatch = item.title.match(/\d+/);
-                if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
-              }
-              if (item.sfen) sheetOnlyMap[`${sheetPrefix}sfen_${item.sfen}`] = moves;
-            }
-          });
-          if (hasNew) {
-            const newMap = { ...solutionsMap, ...sheetOnlyMap };
-            saveSolutionsMap(newMap);
-            setProblems(prev => attachRegisteredSolutions(prev, sheetOnlyMap, true, nextSheetTitle));
-          }
+    sheetAnswers.forEach(item => {
+      let moves: Move[] | null = null;
+      if (item.rawJson) {
+        try {
+          const parsed = JSON.parse(item.rawJson);
+          if (Array.isArray(parsed) && parsed.length > 0) moves = parsed;
+        } catch (e) {}
+      }
+      if (!moves && item.movesText && item.sfen) {
+        moves = parseJapaneseMovesToMoves(item.movesText, item.sfen);
+      }
+      if (!moves && item.movesText) {
+        const matchProb = targetProblems.find(p =>
+          (p.title && item.title && p.title.trim() === item.title.trim()) ||
+          (item.problemLabel && item.problemLabel.includes(String(p.id))) ||
+          (item.title && item.title.includes(String(p.id)))
+        );
+        if (matchProb?.initialSfen) {
+          moves = parseJapaneseMovesToMoves(item.movesText, matchProb.initialSfen);
         }
+      }
+      if (moves && moves.length > 0) {
+        syncedCount++;
+        if (item.problemLabel) {
+          const numMatch = item.problemLabel.match(/\d+/);
+          if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
+        }
+        if (item.title) {
+          sheetOnlyMap[`${sheetPrefix}title_${item.title}`] = moves;
+          const numMatch = item.title.match(/\d+/);
+          if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
+        }
+        if (item.sfen) sheetOnlyMap[`${sheetPrefix}sfen_${item.sfen}`] = moves;
+      }
+    });
+
+    return { sheetOnlyMap, syncedCount };
+  };
+
+  const syncSheetForTarget = async (
+    targetUrl: string,
+    targetProblems: Problem[],
+    sheetTitle: string,
+    accessToken: string | null = null,
+    forceRefresh = false
+  ) => {
+    const sheetId = extractSpreadsheetId(targetUrl);
+    if (!sheetId) return { syncedCount: 0, sheetOnlyMap: {} as Record<string, Move[]> };
+    const sheetGid = extractSpreadsheetGid(targetUrl);
+    const effectiveSheet = sanitizeSheetTitle(sheetTitle);
+    const syncKey = `${sheetId}::${effectiveSheet}`;
+
+    if (!forceRefresh) {
+      if (syncedSheetsSessionRef.current.has(syncKey)) {
+        return { syncedCount: 0, sheetOnlyMap: {} as Record<string, Move[]> };
+      }
+      const inFlight = startupPrefetchPromisesRef.current.get(syncKey);
+      if (inFlight) {
+        return await inFlight;
+      }
+    }
+
+    const runSync = async () => {
+      try {
+        const sheetAnswers = await fetchAnswersFromSpreadsheet(sheetId, accessToken, sheetGid, effectiveSheet);
+        syncedSheetsSessionRef.current.add(syncKey);
+        if (!sheetAnswers || sheetAnswers.length === 0) {
+          return { syncedCount: 0, sheetOnlyMap: {} as Record<string, Move[]> };
+        }
+        const { sheetOnlyMap, syncedCount } = buildSheetMapFromAnswers(sheetAnswers, targetProblems, effectiveSheet);
+        if (syncedCount > 0) {
+          await mergeSolutionsMap(sheetOnlyMap);
+        }
+        return { syncedCount, sheetOnlyMap };
+      } finally {
+        startupPrefetchPromisesRef.current.delete(syncKey);
+      }
+    };
+
+    const promise = runSync();
+    startupPrefetchPromisesRef.current.set(syncKey, promise);
+    return await promise;
+  };
+
+  const fixDefaultSpreadsheetUrl = async (urlToFix: string, showSuccessAlert = true) => {
+    const trimmed = urlToFix.trim();
+    if (!extractSpreadsheetId(trimmed)) {
+      setAlertDialog('有効なGoogleスプレッドシートのURLまたはIDを入力してください。');
+      return false;
+    }
+    syncedSheetsSessionRef.current.clear();
+    startupPrefetchPromisesRef.current.clear();
+    setSpreadsheetUrl(trimmed);
+    setIsSpreadsheetUrlLocked(true);
+    localStorage.setItem('tsumeShogiSpreadsheetUrl', trimmed);
+    await saveProblemsData(problems, appTitle, clearUrl, trimmed, targetSheetTitle);
+
+    if (savedDataSets.length > 0) {
+      const updatedSets = savedDataSets.map(ds => ({ ...ds, spreadsheetUrl: trimmed }));
+      setSavedDataSets(updatedSets);
+      localStorage.setItem('tsumeShogiSavedDataSets', JSON.stringify(updatedSets));
+      fetch('/api/datasets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updatedSets)
       }).catch(() => {});
     }
 
-    setAlertDialog(`データを読み込みました。\n（解答シート: ${nextSheetTitle}）`);
-    setShowStartupModal(false);
+    // Automatically load answers for current dataset and pre-fetch other datasets
+    await handleSyncFromPublicSpreadsheet(trimmed, false, targetSheetTitle);
+    if (savedDataSets.length > 0) {
+      Promise.allSettled(
+        savedDataSets.map(ds => {
+          const dsSheet = ds.sheetTitle || sanitizeSheetTitle(ds.appTitle || ds.title);
+          return syncSheetForTarget(trimmed, ds.problems || [], dsSheet, null, true);
+        })
+      ).catch(() => {});
+    }
+    if (showSuccessAlert) {
+      setAlertDialog('解答登録用 GoogleスプレッドシートのURLをデフォルト設定として固定し、解答を読み込みました。');
+    }
+    return true;
+  };
+
+  const loadDataSetFromStartup = async (dataset: DataSet) => {
+    setLoadingDatasetId(dataset.id);
+    try {
+      const nextSheetTitle = dataset.sheetTitle || sanitizeSheetTitle(dataset.appTitle || dataset.title);
+      setTargetSheetTitle(nextSheetTitle);
+      localStorage.setItem('tsumeShogiTargetSheetTitle', nextSheetTitle);
+
+      const problemsWithImages = attachAnswerImages(dataset.problems, answerImagesMap);
+      let problemsWithSolutions = attachRegisteredSolutions(problemsWithImages, solutionsMapRef.current, false, nextSheetTitle);
+      setAppTitle(dataset.appTitle);
+      localStorage.setItem('tsumeShogiAppTitle', dataset.appTitle);
+
+      const nextClearUrl = dataset.clearUrl || defaultClearUrl;
+      setClearUrl(nextClearUrl);
+      localStorage.setItem('tsumeShogiClearUrl', nextClearUrl);
+
+      const nextSpreadsheetUrl =
+        spreadsheetUrl ||
+        defaultSpreadsheetUrl ||
+        dataset.spreadsheetUrl ||
+        localStorage.getItem('tsumeShogiSpreadsheetUrl') ||
+        '';
+      setSpreadsheetUrl(nextSpreadsheetUrl);
+      if (nextSpreadsheetUrl) {
+        localStorage.setItem('tsumeShogiSpreadsheetUrl', nextSpreadsheetUrl);
+      }
+
+      const sheetId = extractSpreadsheetId(nextSpreadsheetUrl);
+      const syncKey = sheetId ? `${sheetId}::${sanitizeSheetTitle(nextSheetTitle)}` : '';
+      const alreadySyncedInSession = Boolean(syncKey && syncedSheetsSessionRef.current.has(syncKey));
+
+      if (sheetId && !alreadySyncedInSession) {
+        setIsSyncingPublicSheet(true);
+        try {
+          const syncPromise = syncSheetForTarget(nextSpreadsheetUrl, dataset.problems, nextSheetTitle, null, false);
+          const timeoutPromise = new Promise<{ syncedCount: number; sheetOnlyMap: Record<string, Move[]> }>(resolve =>
+            setTimeout(() => resolve({ syncedCount: 0, sheetOnlyMap: {} }), 5000)
+          );
+          const { syncedCount, sheetOnlyMap } = await Promise.race([syncPromise, timeoutPromise]);
+          if (syncedCount > 0) {
+            problemsWithSolutions = attachRegisteredSolutions(problemsWithSolutions, sheetOnlyMap, true, nextSheetTitle);
+          }
+        } catch (e) {
+          console.warn('Could not sync startup dataset from spreadsheet:', e);
+        } finally {
+          setIsSyncingPublicSheet(false);
+        }
+      }
+
+      setProblems(problemsWithSolutions);
+
+      const shouldRandom = localStorage.getItem('tsumeShogiRandomOrder') === 'true';
+      if (shouldRandom && problemsWithSolutions.length > 0) {
+        setCurrentProblemIndex(Math.floor(Math.random() * problemsWithSolutions.length));
+      } else {
+        setCurrentProblemIndex(0);
+      }
+
+      setResetTrigger(prev => prev + 1);
+      saveProblemsData(problemsWithSolutions, dataset.appTitle, nextClearUrl, nextSpreadsheetUrl, nextSheetTitle);
+      setAlertDialog(`データを読み込みました。\n（解答シート: ${nextSheetTitle}）`);
+      setShowStartupModal(false);
+    } finally {
+      setLoadingDatasetId(null);
+    }
   };
 
   const saveCurrentDataSet = async () => {
@@ -418,7 +546,7 @@ export default function App() {
       title: `${appTitle} (${new Date().toLocaleDateString()})`,
       appTitle: appTitle,
       clearUrl: clearUrl,
-      spreadsheetUrl: spreadsheetUrl,
+      spreadsheetUrl: spreadsheetUrl || defaultSpreadsheetUrl,
       sheetTitle: effectiveSheet,
       problems: currentDataToCopy,
       timestamp: Date.now()
@@ -451,20 +579,50 @@ export default function App() {
         localStorage.setItem('tsumeShogiTargetSheetTitle', nextSheetTitle);
 
         const problemsWithImages = attachAnswerImages(dataset.problems, answerImagesMap);
-        const problemsWithSolutions = attachRegisteredSolutions(problemsWithImages, solutionsMap, false, nextSheetTitle);
-        setProblems(problemsWithSolutions);
+        let problemsWithSolutions = attachRegisteredSolutions(problemsWithImages, solutionsMapRef.current, false, nextSheetTitle);
         setAppTitle(dataset.appTitle);
         localStorage.setItem('tsumeShogiAppTitle', dataset.appTitle);
-        
+
         const nextClearUrl = dataset.clearUrl || defaultClearUrl;
         setClearUrl(nextClearUrl);
         localStorage.setItem('tsumeShogiClearUrl', nextClearUrl);
 
-        const nextSpreadsheetUrl = dataset.spreadsheetUrl || spreadsheetUrl || localStorage.getItem('tsumeShogiSpreadsheetUrl') || defaultSpreadsheetUrl;
+        const nextSpreadsheetUrl =
+          spreadsheetUrl ||
+          defaultSpreadsheetUrl ||
+          dataset.spreadsheetUrl ||
+          localStorage.getItem('tsumeShogiSpreadsheetUrl') ||
+          '';
         setSpreadsheetUrl(nextSpreadsheetUrl);
         if (nextSpreadsheetUrl) {
           localStorage.setItem('tsumeShogiSpreadsheetUrl', nextSpreadsheetUrl);
         }
+
+        const sheetId = extractSpreadsheetId(nextSpreadsheetUrl);
+        const syncKey = sheetId ? `${sheetId}::${sanitizeSheetTitle(nextSheetTitle)}` : '';
+        const alreadySyncedInSession = Boolean(syncKey && syncedSheetsSessionRef.current.has(syncKey));
+
+        if (sheetId && !alreadySyncedInSession) {
+          setIsSyncingPublicSheet(true);
+          try {
+            const { syncedCount, sheetOnlyMap } = await syncSheetForTarget(
+              nextSpreadsheetUrl,
+              dataset.problems,
+              nextSheetTitle,
+              null,
+              false
+            );
+            if (syncedCount > 0) {
+              problemsWithSolutions = attachRegisteredSolutions(problemsWithSolutions, sheetOnlyMap, true, nextSheetTitle);
+            }
+          } catch (e) {
+            console.warn('Could not sync dataset from spreadsheet:', e);
+          } finally {
+            setIsSyncingPublicSheet(false);
+          }
+        }
+
+        setProblems(problemsWithSolutions);
 
         const shouldRandom = localStorage.getItem('tsumeShogiRandomOrder') === 'true';
         if (shouldRandom && problemsWithSolutions.length > 0) {
@@ -472,62 +630,9 @@ export default function App() {
         } else {
           setCurrentProblemIndex(0);
         }
-        
+
         setResetTrigger(prev => prev + 1);
-        
         saveProblemsData(problemsWithSolutions, dataset.appTitle, nextClearUrl, nextSpreadsheetUrl, nextSheetTitle);
-
-        const sheetId = extractSpreadsheetId(nextSpreadsheetUrl);
-        const sheetGid = extractSpreadsheetGid(nextSpreadsheetUrl);
-        if (sheetId) {
-          const sheetPrefix = `sheet_${nextSheetTitle}::`;
-          fetchAnswersFromSpreadsheet(sheetId, null, sheetGid, nextSheetTitle).then((sheetAnswers) => {
-            if (sheetAnswers && sheetAnswers.length > 0) {
-              const sheetOnlyMap: Record<string, Move[]> = {};
-              let hasNew = false;
-              sheetAnswers.forEach(item => {
-                let moves: Move[] | null = null;
-                if (item.rawJson) {
-                  try {
-                    const parsed = JSON.parse(item.rawJson);
-                    if (Array.isArray(parsed) && parsed.length > 0) moves = parsed;
-                  } catch (e) {}
-                }
-                if (!moves && item.movesText && item.sfen) {
-                  moves = parseJapaneseMovesToMoves(item.movesText, item.sfen);
-                }
-                if (!moves && item.movesText) {
-                  const matchProb = dataset.problems.find(p =>
-                    (p.title && item.title && p.title.trim() === item.title.trim()) ||
-                    (item.problemLabel && item.problemLabel.includes(String(p.id)))
-                  );
-                  if (matchProb?.initialSfen) {
-                    moves = parseJapaneseMovesToMoves(item.movesText, matchProb.initialSfen);
-                  }
-                }
-                if (moves && moves.length > 0) {
-                  hasNew = true;
-                  if (item.problemLabel) {
-                    const numMatch = item.problemLabel.match(/\d+/);
-                    if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
-                  }
-                  if (item.title) {
-                    sheetOnlyMap[`${sheetPrefix}title_${item.title}`] = moves;
-                    const numMatch = item.title.match(/\d+/);
-                    if (numMatch) sheetOnlyMap[`${sheetPrefix}id_${numMatch[0]}`] = moves;
-                  }
-                  if (item.sfen) sheetOnlyMap[`${sheetPrefix}sfen_${item.sfen}`] = moves;
-                }
-              });
-              if (hasNew) {
-                const newMap = { ...solutionsMap, ...sheetOnlyMap };
-                saveSolutionsMap(newMap);
-                setProblems(prev => attachRegisteredSolutions(prev, sheetOnlyMap, true, nextSheetTitle));
-              }
-            }
-          }).catch(() => {});
-        }
-
         setAlertDialog(`データを読み込みました。\n（解答シート: ${nextSheetTitle}）`);
       }
     });
@@ -645,12 +750,14 @@ export default function App() {
         if (localClearUrl) setClearUrl(localClearUrl);
       }
 
-      if (apiSpreadsheetUrl) {
-        setSpreadsheetUrl(apiSpreadsheetUrl);
-        localStorage.setItem('tsumeShogiSpreadsheetUrl', apiSpreadsheetUrl);
-      } else {
-        const localSpreadsheetUrl = localStorage.getItem('tsumeShogiSpreadsheetUrl');
-        if (localSpreadsheetUrl) setSpreadsheetUrl(localSpreadsheetUrl);
+      const resolvedStartupSpreadsheet =
+        apiSpreadsheetUrl ||
+        defaultSpreadsheetUrl ||
+        localStorage.getItem('tsumeShogiSpreadsheetUrl') ||
+        '';
+      if (resolvedStartupSpreadsheet) {
+        setSpreadsheetUrl(resolvedStartupSpreadsheet);
+        localStorage.setItem('tsumeShogiSpreadsheetUrl', resolvedStartupSpreadsheet);
       }
 
       const resolvedAppTitle = apiAppTitle || localStorage.getItem('tsumeShogiAppTitle') || defaultTitle;
@@ -681,6 +788,7 @@ export default function App() {
         }
       }
 
+      let startupDataSets: DataSet[] = [];
       try {
         const dsRes = await fetch('/api/datasets');
         let fetchedDataSets: any[] = [];
@@ -705,6 +813,7 @@ export default function App() {
         const finalDatasets = Array.from(mergedMap.values());
         
         if (finalDatasets.length > 0) {
+          startupDataSets = finalDatasets;
           setSavedDataSets(finalDatasets);
           localStorage.setItem('tsumeShogiSavedDataSets', JSON.stringify(finalDatasets));
         } else {
@@ -712,6 +821,7 @@ export default function App() {
           if (savedSets) {
             try {
               const parsed = JSON.parse(savedSets);
+              startupDataSets = parsed;
               setSavedDataSets(parsed);
             } catch (e) {
               console.error(e);
@@ -737,7 +847,9 @@ export default function App() {
             }
           } catch (err) {}
         }
-        setSavedDataSets(Array.from(mergedMap.values()));
+        const fallbackDatasets = Array.from(mergedMap.values());
+        startupDataSets = fallbackDatasets;
+        setSavedDataSets(fallbackDatasets);
       }
 
       const baseList = (apiProblems && apiProblems.length > 0) ? apiProblems :
@@ -765,7 +877,7 @@ export default function App() {
       }
 
       // Check spreadsheet for registered answers on startup (scoped by dataset sheet tab, no login required)
-      const startupSpreadsheetUrl = apiSpreadsheetUrl || localStorage.getItem('tsumeShogiSpreadsheetUrl') || defaultSpreadsheetUrl;
+      const startupSpreadsheetUrl = resolvedStartupSpreadsheet;
       const targetSpreadsheetId = extractSpreadsheetId(startupSpreadsheetUrl);
       const targetSpreadsheetGid = extractSpreadsheetGid(startupSpreadsheetUrl);
       const sheetOnlySolutionsMap: Record<string, Move[]> = {};
@@ -826,11 +938,13 @@ export default function App() {
               }
             });
           }
+          syncedSheetsSessionRef.current.add(`${targetSpreadsheetId}::${sanitizeSheetTitle(initialSheetTitle)}`);
         } catch (e) {
           console.warn("Could not load answers from spreadsheet on startup:", e);
         }
       }
 
+      solutionsMapRef.current = combinedSolutionsMap;
       setSolutionsMap(combinedSolutionsMap);
       setIDBValue('tsumeShogiSolutionsMap', combinedSolutionsMap).catch(() => {});
       try {
@@ -841,6 +955,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(combinedSolutionsMap)
       }).catch(() => {});
+
+      // Auto-load registered answers for all datasets once at startup (no login required)
+      if (targetSpreadsheetId && startupDataSets.length > 0) {
+        Promise.allSettled(
+          startupDataSets.map(ds => {
+            const dsSheet = ds.sheetTitle || sanitizeSheetTitle(ds.appTitle || ds.title);
+            return syncSheetForTarget(startupSpreadsheetUrl, ds.problems || [], dsSheet, null, false);
+          })
+        ).catch(() => {});
+      }
 
       const mergedProblems = baseList.map((prob, idx) => {
         let answerImageUrl = prob.answerImageUrl;
@@ -905,7 +1029,7 @@ export default function App() {
         body: JSON.stringify({
           appTitle: apiAppTitle || defaultTitle,
           clearUrl: apiClearUrl || defaultClearUrl,
-          spreadsheetUrl: apiSpreadsheetUrl || defaultSpreadsheetUrl,
+          spreadsheetUrl: resolvedStartupSpreadsheet,
           sheetTitle: initialSheetTitle,
           problems: mergedProblems
         })
@@ -955,7 +1079,7 @@ export default function App() {
       fetch('/api/problems', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ appTitle, clearUrl, spreadsheetUrl, sheetTitle: targetSheetTitle, problems })
+        body: JSON.stringify({ appTitle, clearUrl, spreadsheetUrl: spreadsheetUrl || defaultSpreadsheetUrl, sheetTitle: targetSheetTitle, problems })
       })
       .then(res => {
         if (!res.ok) throw new Error("Save failed");
@@ -1909,15 +2033,15 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
           }
 
           const prefix = `sheet_${result.sheetTitle}::`;
-          const newMap = { ...solutionsMap };
-          if (targetProb.id) newMap[`${prefix}id_${targetProb.id}`] = movesToRegister;
-          if (targetProb.title) newMap[`${prefix}title_${targetProb.title}`] = movesToRegister;
+          const sheetUpdates: Record<string, Move[]> = {};
+          if (targetProb.id) sheetUpdates[`${prefix}id_${targetProb.id}`] = movesToRegister;
+          if (targetProb.title) sheetUpdates[`${prefix}title_${targetProb.title}`] = movesToRegister;
           if (targetProb.initialSfen) {
-            newMap[`${prefix}sfen_${targetProb.initialSfen}`] = movesToRegister;
-            newMap[`sfen_${targetProb.initialSfen}`] = movesToRegister;
+            sheetUpdates[`${prefix}sfen_${targetProb.initialSfen}`] = movesToRegister;
+            sheetUpdates[`sfen_${targetProb.initialSfen}`] = movesToRegister;
           }
-          if (probIdx !== -1) newMap[`${prefix}idx_${probIdx}`] = movesToRegister;
-          await saveSolutionsMap(newMap);
+          if (probIdx !== -1) sheetUpdates[`${prefix}idx_${probIdx}`] = movesToRegister;
+          await mergeSolutionsMap(sheetUpdates);
 
           setShowSolutionModal(false);
           const baseSheetUrl = `https://docs.google.com/spreadsheets/d/${currentId}/edit`;
@@ -1966,13 +2090,11 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
     try {
       const effectiveSheetTitle = sanitizeSheetTitle(targetSheetTitle || appTitle);
       const newSheet = await createNewSpreadsheet(token, appTitle, effectiveSheetTitle);
-      setSpreadsheetUrl(newSheet.spreadsheetUrl);
-      localStorage.setItem('tsumeShogiSpreadsheetUrl', newSheet.spreadsheetUrl);
       setTargetSheetTitle(newSheet.sheetTitle);
       localStorage.setItem('tsumeShogiTargetSheetTitle', newSheet.sheetTitle);
-      await saveProblemsData(problems, appTitle, clearUrl, newSheet.spreadsheetUrl, newSheet.sheetTitle);
+      await fixDefaultSpreadsheetUrl(newSheet.spreadsheetUrl, false);
       setShowSpreadsheetConfigModal(false);
-      setAlertDialog(`新しいGoogleスプレッドシートを作成し、連携しました！\nシート名: ${newSheet.sheetTitle}\nURL: ${newSheet.spreadsheetUrl}`);
+      setAlertDialog(`新しいGoogleスプレッドシートを作成し、デフォルト設定に固定しました！\nシート名: ${newSheet.sheetTitle}\nURL: ${newSheet.spreadsheetUrl}`);
     } catch (err: any) {
       console.error("Create spreadsheet error:", err);
       setAlertDialog(`スプレッドシートの作成に失敗しました:\n${err.message}`);
@@ -2068,6 +2190,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
         sheetGid,
         effectiveSheetTitle
       );
+      syncedSheetsSessionRef.current.add(`${sheetId}::${effectiveSheetTitle}`);
 
       if (!sheetAnswers || sheetAnswers.length === 0) {
         if (showFeedback) {
@@ -2119,8 +2242,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
       });
 
       if (syncedCount > 0) {
-        const newMap = { ...solutionsMap, ...sheetOnlyMap };
-        await saveSolutionsMap(newMap);
+        await mergeSolutionsMap(sheetOnlyMap);
         const updatedProblems = attachRegisteredSolutions(problems, sheetOnlyMap, true, effectiveSheetTitle);
         await saveProblemsData(updatedProblems);
         if (showFeedback) {
@@ -2970,24 +3092,65 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                     )}
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-stone-700 block">スプレッドシート URL または ID</label>
-                    <input
-                      type="text"
-                      value={spreadsheetUrl}
-                      onChange={(e) => {
-                        setSpreadsheetUrl(e.target.value);
-                        localStorage.setItem('tsumeShogiSpreadsheetUrl', e.target.value);
-                      }}
-                      onBlur={() => {
-                        saveProblemsData(problems, appTitle, clearUrl, spreadsheetUrl, targetSheetTitle);
-                        if (extractSpreadsheetId(spreadsheetUrl)) {
-                          handleSyncFromPublicSpreadsheet(spreadsheetUrl, false, targetSheetTitle);
-                        }
-                      }}
-                      className="w-full text-xs font-mono p-2 border border-stone-400 rounded-lg bg-white text-stone-900 focus:outline-none focus:ring-2 focus:ring-stone-500"
-                      placeholder="https://docs.google.com/spreadsheets/d/.../edit"
-                    />
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-stone-700 flex items-center gap-1.5">
+                        スプレッドシート URL または ID
+                        {extractSpreadsheetId(spreadsheetUrl) && isSpreadsheetUrlLocked && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded border border-emerald-300">
+                            <Lock size={10} />
+                            デフォルト固定中
+                          </span>
+                        )}
+                      </label>
+                      {extractSpreadsheetId(spreadsheetUrl) && (
+                        <button
+                          type="button"
+                          onClick={() => setIsSpreadsheetUrlLocked(prev => !prev)}
+                          className="text-[11px] text-stone-600 hover:text-stone-900 underline flex items-center gap-1 cursor-pointer"
+                        >
+                          {isSpreadsheetUrlLocked ? <Unlock size={11} /> : <Lock size={11} />}
+                          {isSpreadsheetUrlLocked ? 'URLを変更する' : 'ロックに戻す'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={spreadsheetUrl}
+                        readOnly={isSpreadsheetUrlLocked && Boolean(extractSpreadsheetId(spreadsheetUrl))}
+                        onChange={(e) => {
+                          setSpreadsheetUrl(e.target.value);
+                          localStorage.setItem('tsumeShogiSpreadsheetUrl', e.target.value);
+                        }}
+                        onBlur={() => {
+                          saveProblemsData(problems, appTitle, clearUrl, spreadsheetUrl, targetSheetTitle);
+                          if (extractSpreadsheetId(spreadsheetUrl)) {
+                            handleSyncFromPublicSpreadsheet(spreadsheetUrl, false, targetSheetTitle);
+                          }
+                        }}
+                        className={`flex-1 text-xs font-mono p-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-stone-500 ${
+                          isSpreadsheetUrlLocked && extractSpreadsheetId(spreadsheetUrl)
+                            ? 'border-emerald-300 bg-emerald-50/50 text-stone-700'
+                            : 'border-stone-400 bg-white text-stone-900'
+                        }`}
+                        placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                      />
+                      {(!isSpreadsheetUrlLocked || !extractSpreadsheetId(spreadsheetUrl)) && (
+                        <button
+                          type="button"
+                          onClick={() => fixDefaultSpreadsheetUrl(spreadsheetUrl, true)}
+                          className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold shadow-sm transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          デフォルトに固定
+                        </button>
+                      )}
+                    </div>
+                    {!extractSpreadsheetId(spreadsheetUrl) && (
+                      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 leading-tight">
+                        ※ 固定されたデフォルトのスプレッドシートURLがまだ設定されていません。URLを入力して「デフォルトに固定」を押すと、起動時に自動で解答を読み込むようになります。
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-1">
@@ -3395,24 +3558,39 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                 </button>
               </div>
               <div className="p-4 sm:p-6 overflow-y-auto flex-1 flex flex-col gap-3">
-                <span className="text-sm font-bold text-stone-700">保存済みデータから選ぶ:</span>
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-bold text-stone-700">保存済みデータから選ぶ:</span>
+                  {loadingDatasetId && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700">
+                      <Loader2 size={13} className="animate-spin" />
+                      スプレッドシートの解答を読み込み中...
+                    </span>
+                  )}
+                </div>
                 <div className="flex flex-col gap-2">
                   {savedDataSets.map((ds) => (
                     <button
                       key={ds.id}
+                      disabled={loadingDatasetId !== null}
                       onClick={() => {
                         loadDataSetFromStartup(ds);
                       }}
-                      className="flex flex-col items-start bg-white px-4 py-3 rounded-lg border border-stone-300 shadow-sm hover:border-amber-400 hover:bg-stone-50 transition-colors w-full text-left focus:outline-none focus:ring-2 focus:ring-stone-500"
+                      className="flex items-center justify-between bg-white px-4 py-3 rounded-lg border border-stone-300 shadow-sm hover:border-amber-400 hover:bg-stone-50 transition-colors w-full text-left focus:outline-none focus:ring-2 focus:ring-stone-500 disabled:opacity-60"
                     >
-                      <span className="font-bold text-stone-800 text-base">{ds.title}</span>
-                      <span className="text-xs text-stone-600 mt-1">{ds.problems.length}問収録</span>
+                      <div className="flex flex-col items-start">
+                        <span className="font-bold text-stone-800 text-base">{ds.title}</span>
+                        <span className="text-xs text-stone-600 mt-1">{ds.problems.length}問収録</span>
+                      </div>
+                      {loadingDatasetId === ds.id && (
+                        <Loader2 size={18} className="animate-spin text-amber-600 flex-shrink-0" />
+                      )}
                     </button>
                   ))}
                 </div>
               </div>
               <div className="p-4 bg-[#FDF6E2] border-t border-stone-300 flex justify-center">
                 <button
+                  disabled={loadingDatasetId !== null}
                   onClick={() => {
                     if (savedDataSets.length > 0) {
                       const randomDatasetIndex = Math.floor(Math.random() * savedDataSets.length);
@@ -3422,7 +3600,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                       setCurrentProblemIndex(0);
                     }
                   }}
-                  className="px-6 py-2 bg-white border border-stone-400 text-stone-800 font-bold rounded-lg hover:bg-stone-200 transition-colors shadow-sm"
+                  className="px-6 py-2 bg-white border border-stone-400 text-stone-800 font-bold rounded-lg hover:bg-stone-200 transition-colors shadow-sm disabled:opacity-60"
                 >
                   ランダムで選択
                 </button>
@@ -3883,21 +4061,15 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                 <button
                   onClick={async () => {
                     const trimmed = tempSpreadsheetInput.trim();
-                    const validId = extractSpreadsheetId(trimmed);
-                    if (!validId) {
-                      setAlertDialog('有効なGoogleスプレッドシートのURLまたはIDを入力してください。');
-                      return;
-                    }
-                    setSpreadsheetUrl(trimmed);
-                    localStorage.setItem('tsumeShogiSpreadsheetUrl', trimmed);
-                    await saveProblemsData(problems, appTitle, clearUrl, trimmed);
+                    const ok = await fixDefaultSpreadsheetUrl(trimmed, false);
+                    if (!ok) return;
                     setShowSpreadsheetConfigModal(false);
                     if (pendingSpreadsheetAction) {
                       const action = pendingSpreadsheetAction;
                       setPendingSpreadsheetAction(null);
                       await action();
                     } else {
-                      setAlertDialog('スプレッドシートを設定しました。');
+                      setAlertDialog('スプレッドシートをデフォルト設定に固定しました。');
                     }
                   }}
                   className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm transition-colors shadow-sm cursor-pointer"
