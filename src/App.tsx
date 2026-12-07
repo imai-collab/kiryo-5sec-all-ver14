@@ -23,6 +23,12 @@ import {
 import { getIDBValue, setIDBValue } from './lib/db';
 import {
   googleSignIn,
+  googleSignInWithRedirect,
+  googleSignInWithGIS,
+  checkRedirectSignIn,
+  formatGoogleAuthError,
+  isInIframe,
+  isInAppBrowser,
   getAccessToken,
   getCurrentUser,
   initAuth,
@@ -61,7 +67,9 @@ export default function App() {
     return localStorage.getItem('tsumeShogiTargetSheetTitle') || defaultSheetTitle;
   });
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [hasGisToken, setHasGisToken] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isSpreadsheetSaving, setIsSpreadsheetSaving] = useState(false);
   const [isSyncingPublicSheet, setIsSyncingPublicSheet] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -1045,7 +1053,7 @@ export default function App() {
     fetchProblems();
   }, []);
 
-  // Passive auth state listener (never prompts user or blocks on startup)
+  // Passive auth state listener & redirect result check (never prompts user or blocks on startup)
   useEffect(() => {
     const unsubscribe = initAuth(
       (user) => {
@@ -1055,6 +1063,21 @@ export default function App() {
         setCurrentUser(null);
       }
     );
+
+    checkRedirectSignIn()
+      .then((res) => {
+        if (res) {
+          setCurrentUser(res.user);
+          setHasGisToken(false);
+          setAuthError(null);
+          setAlertDialog(`Googleアカウント（${res.user.email || '認証済み'}）でログインしました。続けて解答登録を行えます。`);
+        }
+      })
+      .catch((err) => {
+        console.warn('Redirect sign-in error:', err);
+        setAlertDialog(formatGoogleAuthError(err));
+      });
+
     return () => {
       if (typeof unsubscribe === 'function') (unsubscribe as any)();
     };
@@ -1952,10 +1975,12 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
 
   const handleGoogleLogin = async () => {
     setIsLoggingIn(true);
+    setAuthError(null);
     try {
       const res = await googleSignIn();
       if (res) {
         setCurrentUser(res.user);
+        setHasGisToken(false);
         setShowAuthModal(false);
         if (pendingSpreadsheetAction) {
           const action = pendingSpreadsheetAction;
@@ -1965,9 +1990,44 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
           setAlertDialog(`Googleアカウント（${res.user.email}）でログインしました。`);
         }
       }
+      // If res is null, redirect flow was triggered and browser is navigating away
     } catch (err: any) {
       console.error("Login failed:", err);
-      setAlertDialog(`ログインに失敗しました: ${err.message || 'キャンセルまたはエラー'}`);
+      setAuthError(formatGoogleAuthError(err));
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleGoogleRedirectLogin = async () => {
+    setIsLoggingIn(true);
+    setAuthError(null);
+    try {
+      await googleSignInWithRedirect();
+    } catch (err: any) {
+      console.error("Redirect login failed:", err);
+      setAuthError(formatGoogleAuthError(err));
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleGoogleGisLogin = async () => {
+    setIsLoggingIn(true);
+    setAuthError(null);
+    try {
+      await googleSignInWithGIS();
+      setHasGisToken(true);
+      setShowAuthModal(false);
+      if (pendingSpreadsheetAction) {
+        const action = pendingSpreadsheetAction;
+        setPendingSpreadsheetAction(null);
+        await action();
+      } else {
+        setAlertDialog('Googleアカウントでログインしました。続けて解答登録を行えます。');
+      }
+    } catch (err: any) {
+      console.error("GIS login failed:", err);
+      setAuthError(formatGoogleAuthError(err));
     } finally {
       setIsLoggingIn(false);
     }
@@ -3060,15 +3120,16 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                       <FileSpreadsheet className="w-5 h-5 text-emerald-700" />
                       <span className="text-sm font-bold text-stone-800">解答登録用 Googleスプレッドシート</span>
                     </div>
-                    {currentUser ? (
+                    {(currentUser || hasGisToken) ? (
                       <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 truncate max-w-[130px]" title={currentUser.email || ''}>
-                          {currentUser.email}
+                        <span className="text-[11px] text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 truncate max-w-[130px]" title={currentUser?.email || 'Googleアカウント連携中'}>
+                          {currentUser?.email || 'Google連携中'}
                         </span>
                         <button
                           onClick={async () => {
                             await googleLogout();
                             setCurrentUser(null);
+                            setHasGisToken(false);
                             setAlertDialog('Googleアカウントからログアウトしました。');
                           }}
                           className="text-xs text-stone-500 hover:text-stone-800 underline flex items-center gap-0.5 cursor-pointer"
@@ -3081,6 +3142,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                     ) : (
                       <button
                         onClick={() => {
+                          setAuthError(null);
                           setAuthModalReason('Googleアカウントでのログイン');
                           setShowAuthModal(true);
                         }}
@@ -3890,7 +3952,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+            className="fixed inset-0 bg-black/60 z-[80] flex items-center justify-center p-4 backdrop-blur-sm"
             onClick={() => setAlertDialog(null)}
           >
             <motion.div
@@ -3922,7 +3984,7 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+            className="fixed inset-0 bg-black/60 z-[80] flex items-center justify-center p-4 backdrop-blur-sm"
             onClick={() => setConfirmDialog(null)}
           >
             <motion.div
@@ -3967,16 +4029,19 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
-            onClick={() => setShowAuthModal(false)}
+            onClick={() => {
+              setAuthError(null);
+              setShowAuthModal(false);
+            }}
           >
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl p-6 sm:p-7 max-w-sm w-full shadow-2xl flex flex-col items-center gap-4 text-center border border-stone-200"
+              className="bg-white rounded-2xl p-6 sm:p-7 max-w-sm w-full shadow-2xl flex flex-col items-center gap-3.5 text-center border border-stone-200 max-h-[90vh] overflow-y-auto"
             >
-              <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700">
+              <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 flex-shrink-0">
                 <FileSpreadsheet size={26} />
               </div>
               <div>
@@ -3988,16 +4053,67 @@ SFEN形式の例: 7nl/1R3sk2/5pppp/9/9/9/9/9/9 b GS 1
                 </p>
               </div>
 
-              <div className="w-full flex justify-center py-2">
+              {isInAppBrowser() && (
+                <div className="w-full bg-amber-50 border border-amber-300 rounded-xl p-3 text-left text-xs text-amber-900 space-y-2">
+                  <p className="font-bold">アプリ内ブラウザでの制限について</p>
+                  <p className="leading-relaxed">
+                    LINEやSNS等のアプリ内ブラウザではGoogleのセキュリティ制限によりログインできない場合があります。右上のメニュー等から「Safariで開く」または「Chromeで開く」をお試しください。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(window.location.href);
+                        setAlertDialog('アプリのURLをコピーしました。SafariやChromeに貼り付けて開いてください。');
+                      } catch {
+                        setAlertDialog('URLのコピーに失敗しました。');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 text-white rounded-lg font-bold text-[11px] hover:bg-amber-700 cursor-pointer"
+                  >
+                    <Copy size={12} />
+                    このURLをコピー
+                  </button>
+                </div>
+              )}
+
+              {authError && (
+                <div className="w-full bg-red-50 border border-red-200 rounded-xl p-3 text-left text-xs text-red-700 font-medium leading-relaxed">
+                  {authError}
+                </div>
+              )}
+
+              <div className="w-full flex flex-col items-center gap-2 py-1">
                 <GoogleSignInButton
                   onClick={handleGoogleLogin}
                   disabled={isLoggingIn}
                   text={isLoggingIn ? 'ログイン処理中...' : 'Googleでログイン'}
                 />
+
+                {!isInIframe() && (
+                  <button
+                    type="button"
+                    disabled={isLoggingIn}
+                    onClick={handleGoogleRedirectLogin}
+                    className="w-full max-w-[260px] py-2 px-3 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold text-xs rounded-lg border border-stone-300 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    画面遷移でログイン（スマホ・ポップアップ不可向け）
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={handleGoogleGisLogin}
+                  className="text-[11px] text-blue-600 hover:text-blue-800 underline pt-1 cursor-pointer disabled:opacity-50"
+                >
+                  Google OAuthで直接ログイン（別方式）
+                </button>
               </div>
 
               <button
                 onClick={() => {
+                  setAuthError(null);
                   setShowAuthModal(false);
                   setPendingSpreadsheetAction(null);
                 }}
